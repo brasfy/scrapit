@@ -20,22 +20,23 @@ import asyncio
 import json
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
+
 from bs4 import BeautifulSoup
 
 from scraper.scrapers.bs4_scraper import fetch_html, parse_page
 from scraper.logger import log
 
 _CHECKPOINTS_DIR = Path("output") / ".checkpoints"
-_STATE_DIR        = Path("output") / ".scrapit_state"
+_STATE_DIR = Path("output") / ".scrapit_state"
 
 
 class Spider:
     def __init__(self, dados: dict, resume: bool = False):
         self.dados = dados
         self.follow = dados.get("follow", {})
-        self.max = self.follow.get("max", 50)
+        self.max = int(self.follow.get("max", 50))
         self.same_domain = self.follow.get("same_domain", True)
-        self.depth = self.follow.get("depth", 1)
+        self.depth = int(self.follow.get("depth", 1))
         self.selector = self.follow.get("selector", "a")
         self.attr = self.follow.get("attr", "href")
         self.base_domain = urlparse(dados["site"]).netloc
@@ -54,7 +55,7 @@ class Spider:
             self._per_domain = throttle_cfg.get("per_domain", False)
 
         self._last_request = {}  # domain -> timestamp
-        self._locks = {}        # domain -> asyncio.Lock
+        self._locks = {}  # domain -> asyncio.Lock
 
         self._fetch_kw = dict(
             retries=dados.get("retries", 3),
@@ -63,22 +64,26 @@ class Spider:
             cookies=dados.get("cookies"),
             proxy=dados.get("proxy"),
             cache_ttl=cache_cfg.get("ttl", 0) if isinstance(cache_cfg, dict) else 0,
-            delay=0,  # Handled directly by Spider
+            delay=0,  # handled directly by Spider
         )
 
     def _checkpoint_path(self, directive_name: str) -> Path:
         _CHECKPOINTS_DIR.mkdir(parents=True, exist_ok=True)
         return _CHECKPOINTS_DIR / f"{directive_name}.json"
 
-    def _load_checkpoint(self, directive_name: str) -> set[str]:
+    def _load_checkpoint(self, directive_name: str) -> dict:
         cp_file = self._checkpoint_path(directive_name)
         if cp_file.exists():
             try:
                 data = json.loads(cp_file.read_text())
-                return set(data.get("completed", []))
+                return {
+                    "completed": set(data.get("completed", [])),
+                    "queued": data.get("queued", []),
+                    "seen": set(data.get("seen", [])),
+                }
             except Exception:
                 pass
-        return set()
+        return {"completed": set(), "queued": [], "seen": set()}
 
     def _state_path(self, directive_name: str) -> Path:
         _STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -102,20 +107,44 @@ class Spider:
         if path.exists():
             path.unlink()
 
-    def _save_checkpoint(self, directive_name: str, discovered: list[str], completed: set[str]):
+    def _save_checkpoint(
+        self,
+        directive_name: str,
+        queued: list[dict],
+        completed: set[str],
+        seen: set[str],
+    ):
         cp_file = self._checkpoint_path(directive_name)
-        cp_file.write_text(json.dumps(
-            {"directive": directive_name, "discovered": discovered, "completed": list(completed)},
-            indent=2,
-        ))
+        cp_file.write_text(
+            json.dumps(
+                {
+                    "directive": directive_name,
+                    "queued": queued,
+                    "completed": sorted(completed),
+                    "seen": sorted(seen),
+                },
+                indent=2,
+            )
+        )
 
-    def run(self, directive_name: str = "spider", on_result=None) -> list[dict]:
-        """Discover and scrape all linked pages. Returns list of result dicts."""
+    async def run(self, directive_name: str = "spider", on_result=None) -> list[dict]:
+        """
+        Recursively crawl pages up to `depth`, discovering new links from each page.
+        Returns the list of parsed result dicts.
+        """
         completed: set[str] = set()
         visited: set[str] = set()
+        seen: set[str] = set()
+        results: list[dict] = []
+
+        queue: list[dict] = [{"url": self.dados["site"], "depth": 0}]
 
         if self._resume:
-            completed = self._load_checkpoint(directive_name)
+            checkpoint = self._load_checkpoint(directive_name)
+            completed = checkpoint["completed"]
+            seen = checkpoint["seen"]
+            if checkpoint["queued"]:
+                queue = checkpoint["queued"]
             if completed:
                 log(f"spider: resuming — skipping {len(completed)} already-scraped URLs")
 
@@ -124,30 +153,64 @@ class Spider:
             if visited:
                 log(f"spider: incremental — skipping {len(visited)} previously visited URLs")
 
-        index_html = fetch_html(self.dados["site"], **self._fetch_kw)
-        index_soup = BeautifulSoup(index_html, "html.parser")
+        if not seen:
+            seen.add(self.dados["site"])
 
-        discovered = self._discover(index_soup, self.dados["site"])
-        log(f"spider: found {len(discovered)} URLs from {self.dados['site']}")
-        self._save_checkpoint(directive_name, discovered, completed)
+        while queue and len(completed) < self.max:
+            batch = []
+            while queue and len(batch) < max(1, self._parallel) and (len(completed) + len(batch)) < self.max:
+                item = queue.pop(0)
+                url = item["url"]
+                depth = int(item["depth"])
 
-        queue = [
-            url for url in discovered[: self.max]
-            if url not in completed and not (self._incremental and url in visited)
-        ]
+                if url in completed:
+                    continue
+                if self._incremental and url in visited:
+                    continue
 
-        if self._parallel > 1:
-            results = asyncio.run(
-                self._run_parallel(queue, directive_name, completed, visited)
+                batch.append(item)
+
+            if not batch:
+                break
+
+            self._save_checkpoint(directive_name, queue + batch, completed, seen)
+
+            if self._parallel > 1:
+                batch_results = await self._run_parallel(batch, directive_name, completed, visited, seen, on_result=on_result)
+            else:
+                batch_results = self._run_sequential(batch, directive_name, completed, visited, seen, on_result=on_result)
+
+            for entry in batch_results:
+                if not entry:
+                    continue
+
+                result = entry["result"]
+                results.append(result)
+
+                current_url = entry["url"]
+                current_depth = entry["depth"]
+                children = entry["children"]
+
+                if current_depth < self.depth:
+                    for child in children:
+                        if child in seen:
+                            continue
+                        if child in completed:
+                            continue
+                        if self._incremental and child in visited:
+                            continue
+
+                        seen.add(child)
+                        queue.append({"url": child, "depth": current_depth + 1})
+
+            log(
+                f"spider: progress — completed={len(completed)} queued={len(queue)} seen={len(seen)} depth={self.depth}"
             )
-        else:
-            results = self._run_sequential(queue, directive_name, completed, visited, on_result=on_result)
+            self._save_checkpoint(directive_name, queue, completed, seen)
 
-        # Persist incremental state (survives across runs)
         if self._incremental:
             self._save_state(directive_name, visited)
 
-        # Clear crash-recovery checkpoint on successful completion
         cp = self._checkpoint_path(directive_name)
         if cp.exists():
             cp.unlink()
@@ -156,17 +219,22 @@ class Spider:
 
     def _run_sequential(
         self,
-        queue: list[str],
+        batch: list[dict],
         directive_name: str,
         completed: set[str],
         visited: set[str],
+        seen: set[str],
         on_result=None,
     ) -> list[dict]:
         results = []
-        discovered = queue  # already filtered
-        total = len(queue)
+        total = len(batch)
+
         import time
-        for i, url in enumerate(queue, 1):
+
+        for i, item in enumerate(batch, 1):
+            url = item["url"]
+            current_depth = int(item["depth"])
+
             try:
                 if self._delay > 0:
                     domain = urlparse(url).netloc if self._per_domain else "global"
@@ -177,42 +245,65 @@ class Spider:
                         time.sleep(needed)
 
                 html = fetch_html(url, **self._fetch_kw)
+
                 if self._delay > 0:
                     self._last_request[domain] = time.time()
+
                 soup = BeautifulSoup(html, "html.parser")
-                result = parse_page(soup, url, self.dados["scrape"], raw_html=html)
-                result["_source"] = self.dados["site"]
-                results.append(result)
+                parsed = parse_page(soup, url, self.dados["scrape"], raw_html=html)
+                parsed["_source"] = self.dados["site"]
+
+                children = self._discover(soup, url)
+
                 completed.add(url)
                 visited.add(url)
-                self._save_checkpoint(directive_name, discovered, completed)
-                log(f"spider: [{i}/{total}] scraped {url}")
+
+                results.append(
+                    {
+                        "url": url,
+                        "depth": current_depth,
+                        "result": parsed,
+                        "children": children,
+                    }
+                )
+
+                self._save_checkpoint(directive_name, [], completed, seen)
+                log(f"spider: [{i}/{total}] scraped depth={current_depth} {url}")
+
                 if on_result:
-                    on_result(result, i, total)
+                    on_result(parsed, len(completed), self.max)
+
             except Exception as e:
                 log(f"spider: error scraping {url}: {e}", "warning")
+
         return results
 
     async def _run_parallel(
         self,
-        queue: list[str],
+        batch: list[dict],
         directive_name: str,
         completed: set[str],
         visited: set[str],
+        seen: set[str],
+        on_result=None,
     ) -> list[dict]:
         try:
             import httpx
         except ImportError:
             log("spider: httpx not installed, falling back to sequential", "warning")
-            return self._run_sequential(queue, directive_name, completed, visited)
+            return self._run_sequential(batch, directive_name, completed, visited, seen, on_result=on_result)
 
         semaphore = asyncio.Semaphore(self._parallel)
         results_map: dict[int, dict] = {}
 
-        async def fetch_one(idx: int, url: str):
+        async def fetch_one(idx: int, item: dict):
+            url = item["url"]
+            current_depth = int(item["depth"])
+
             async with semaphore:
                 try:
                     import time
+
                     if self._delay > 0:
                         domain = urlparse(url).netloc if self._per_domain else "global"
                         lock = self._locks.setdefault(domain, asyncio.Lock())
@@ -220,7 +311,7 @@ class Spider:
                             last = self._last_request.get(domain, 0)
                             elapsed = time.time() - last
                             if elapsed < 0:
-                                elapsed = 0  # sanity
+                                elapsed = 0
                             needed = self._delay - elapsed
                             if needed > 0:
                                 await asyncio.sleep(needed)
@@ -229,30 +320,50 @@ class Spider:
                     timeout = self._fetch_kw.get("timeout", 15)
                     headers = self._fetch_kw.get("headers") or {}
                     proxy = self._fetch_kw.get("proxy")
-                    proxies = {"http://": proxy, "https://": proxy} if proxy else None
-                    async with httpx.AsyncClient(
-                        headers=headers,
-                        proxies=proxies,
-                        timeout=timeout,
-                        follow_redirects=True,
-                    ) as client:
+
+                    client_kwargs = {
+                        "headers": headers,
+                        "timeout": timeout,
+                        "follow_redirects": True,
+                    }
+
+                    if proxy:
+                        client_kwargs["transport"] = httpx.AsyncHTTPTransport(proxy=proxy)
+
+                    async with httpx.AsyncClient(**client_kwargs) as client:
                         resp = await client.get(url)
                         resp.raise_for_status()
                         html = resp.text
+
                     soup = BeautifulSoup(html, "html.parser")
-                    result = parse_page(soup, url, self.dados["scrape"], raw_html=html)
-                    result["_source"] = self.dados["site"]
-                    results_map[idx] = result
+                    parsed = parse_page(soup, url, self.dados["scrape"], raw_html=html)
+                    parsed["_source"] = self.dados["site"]
+
+                    children = self._discover(soup, url)
+
                     completed.add(url)
                     visited.add(url)
-                    log(f"spider: scraped {url}")
+
+                    results_map[idx] = {
+                        "url": url,
+                        "depth": current_depth,
+                        "result": parsed,
+                        "children": children,
+                    }
+
+                    log(f"spider: scraped depth={current_depth} {url}")
+
+                    if on_result:
+                        on_result(parsed, len(completed), self.max)
+
                 except Exception as e:
                     log(f"spider: error scraping {url}: {e}", "warning")
 
-        tasks = [fetch_one(i, url) for i, url in enumerate(queue)]
+        tasks = [fetch_one(i, item) for i, item in enumerate(batch)]
         await asyncio.gather(*tasks)
 
-        # Preserve order
+        self._save_checkpoint(directive_name, [], completed, seen)
+
         return [results_map[i] for i in sorted(results_map)]
 
     def _discover(self, soup: BeautifulSoup, base_url: str) -> list[str]:
@@ -263,22 +374,27 @@ class Spider:
             href = el.get(self.attr)
             if not href or href.startswith(("#", "javascript:", "mailto:")):
                 continue
+
             url = urljoin(base_url, href).split("#")[0]
+
             if self.same_domain and urlparse(url).netloc != self.base_domain:
                 continue
-            if url not in seen:
-                # Check exclusion patterns
-                import re as _re
-                should_exclude = False
-                for pattern in self._exclude_patterns:
-                    if _re.search(str(pattern), url):
-                        should_exclude = True
-                        break
-                
-                if should_exclude:
-                    continue
 
-                seen.add(url)
-                urls.append(url)
+            if url in seen:
+                continue
+
+            import re as _re
+
+            should_exclude = False
+            for pattern in self._exclude_patterns:
+                if _re.search(str(pattern), url):
+                    should_exclude = True
+                    break
+
+            if should_exclude:
+                continue
+
+            seen.add(url)
+            urls.append(url)
 
         return urls

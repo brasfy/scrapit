@@ -108,7 +108,7 @@ async def grab_elements_by_directive(path: str, resume: bool = False, timeout: i
 
     timeout: per-request timeout in seconds (overrides directive-level setting).
     """
-    with open(path) as f:
+    with open(path, "r", encoding="utf-8") as f:
         dados = yaml.safe_load(f)
 
     dados = _interpolate_env(dados)
@@ -227,7 +227,7 @@ async def _dispatch(dados: dict, stats: ScrapeStats, directive_name: str, resume
         if use not in ("beautifulsoup", "bs4"):
             raise ValueError("Spider mode only supports 'beautifulsoup' backend.")
         spider = Spider(dados, resume=resume)
-        results = spider.run(directive_name=directive_name, on_result=on_result)
+        results = await spider.run(directive_name=directive_name, on_result=on_result)
         stats.urls_scraped = len(results)
         return results
 
