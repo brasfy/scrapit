@@ -1,0 +1,146 @@
+# How to execute it:
+# python -m pip install --upgrade pip
+# pip install -r requirements.txt
+# 
+# mv output/detran_mg_site.json output/detran_mg_site.json.old
+# mv output/scraper.log output/scraper.log.old
+# rm output/.checkpoints
+# rm output/.scrapit_state
+# 
+# python -m scraper.main scrape detran_mg_site --json
+
+site: https://www.detran.mg.gov.br/
+use: beautifulsoup
+
+mode: spider
+
+wait_for: body
+stealth: true
+screenshot: false
+
+# # User-Agent explicito para garantir identidade de browser real tanto no
+# # caminho bs4/requests quanto no caminho httpx (paralelo).
+# # Sem isso, httpx envia "python-httpx/x.x" e o site rejeita a requisicao.
+# headers:
+#   User-Agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+
+follow:
+  selector: 'a'
+  attr: href
+  max: 1000
+  same_domain: true
+  depth: 10
+  incremental: true
+  # Removido o paralelismo por problemas com o httpx
+  # parallel: 5
+  exclude:
+    - 'gov-br'
+    - 'autenticacao'
+    - 'login'
+    - 'mapa-do-site'
+    - '/noticias'
+    - '/sala-de-imprensa/'
+    - 'facebook.com'
+    - 'instagram.com'
+    - 'youtube.com'
+    - 'twitter.com'
+    - 'x.com'
+    - 'mailto:'
+    - 'tel:'
+    - '\.pdf$'
+    - '\.jpg$'
+    - '\.jpeg$'
+    - '\.png$'
+    - '\.gif$'
+    - '\.svg$'
+    - '\.webp$'
+    - '\.zip$'
+    - '\.rar$'
+    - '\?format='
+    - '\?tmpl='
+    - '/component/'
+    - '/search'
+    - '/tags/'
+    - '/feeds/'
+    - '/rss'
+    - '/print'
+    - '/amp'
+    - '#'
+    # Links relativos sem protocolo resolvidos como path pelo spider
+    # ex: href="detran.mg.gov.br/..." vira /pasta/atual/detran.mg.gov.br/...
+    - '/detran\.mg\.gov\.br'
+    - '/transito\.mg\.gov\.br'
+    # URLs sem conteudo util para RAG
+    - '\?sort='
+    - '\?direction='
+    - '/visualizar/\d'
+    - '/preencher-dados'
+    - '/index/'
+    # recursive path trap
+    - '/sobre-o-detran/.*sobre-o-detran'
+    # double-segment trap
+    - '/comunicados/comunicados'
+
+scrape:
+  url:
+    - 'head > link[rel="canonical"]'
+    - attr: href
+    - default: "{{ url }}"
+
+  # Titulo real da pagina esta em h5.titulo-servico-detran (nao ha h1 no site).
+  # Fallback para <title>. Limpeza do prefixo "TRANSITO-MG | " e feita pelo
+  # script fix_scraped.py com regex robusto (sem caracteres acentuados no padrao).
+  page_title:
+    - ['h5.titulo-servico-detran', 'title']
+    - attr: text
+    - strip
+
+  # Breadcrumb confirmado no HTML: <nav aria-label="breadcrumb"><ol class="breadcrumb">
+  # Item 1 = Inicio, Item 2 = Secao, Item 3 = Pagina atual (active).
+  section:
+    - 'nav[aria-label="breadcrumb"] ol.breadcrumb .breadcrumb-item:nth-child(2) a'
+    - attr: text
+    - strip
+    - default: ""
+
+  # Site nao usa meta description. Campo mantido para compatibilidade.
+  summary:
+    - ['meta[name="description"]', 'meta[property="og:description"]']
+    - attr: content
+    - strip
+    - default: ""
+
+  # Primeiro paragrafo apos "O QUE E?" -- resumo do servico para RAG/FAQ.
+  # Confirmado no HTML real das paginas de servico.
+  excerpt:
+    - '#detran-servico-descricao h5 + p'
+    - attr: text
+    - strip
+    - default: ""
+
+  # Conteudo principal. Seletor confirmado no HTML real.
+  # IMPORTANTE: Scrapit so aplica o ULTIMO regex_replace da lista.
+  # Por isso usamos apenas UM regex: substituir non-breaking space por espaco
+  # regular. Essa e a principal causa de palavras coladas no meio das frases
+  # (ex: "acesse\u00a0a paginaRenovar CNH").
+  # O restante da normalizacao e feito pelo script fix_scraped.py.
+  content:
+    - ['#detran-servico-descricao', 'main', '#main-content', '.page-content', 'article']
+    - attr: text
+    - strip
+    - regex_replace:
+        pattern: '\u00a0'
+        repl: ' '
+
+  links:
+    - '#detran-servico-descricao a'
+    - attr: href
+      all: true
+
+validate:
+  page_title:
+    required: true
+    min_length: 3
+  content:
+    required: true
+    min_length: 30
